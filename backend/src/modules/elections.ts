@@ -1,19 +1,13 @@
 import { Router } from 'express';
+import type { Response } from 'express';
 import { z } from 'zod';
 import { pool, withTransaction } from '../db/pool';
 import { AuthRequest, requireRole } from '../middleware/auth';
 import { sendError, sendOk } from '../utils/http';
 import { broadcastElectionUpdate } from '../ws/broadcast';
+import { ElectionStatus, transitionElection, updateSchedule } from '../services/electionState';
 
 export const electionsRouter = Router();
-
-const VALID_TRANSITIONS: Record<string, string[]> = {
-  DRAFT: ['SCHEDULED', 'OPEN'],
-  SCHEDULED: ['OPEN'],
-  OPEN: ['CLOSED'],
-  CLOSED: ['PUBLISHED'],
-  PUBLISHED: [],
-};
 
 // Admin: List all elections
 electionsRouter.get('/admin/elections', requireRole('ADMIN'), async (_req, res) => {
@@ -99,112 +93,112 @@ electionsRouter.post('/admin/elections', requireRole('ADMIN'), async (req: AuthR
   return sendOk(res, election, undefined, 201);
 });
 
-// Admin: Update schedule before OPEN
-const updateScheduleSchema = z.object({
+// Admin: change schedule (BR-06: reason required, audited, every display refetches)
+const scheduleSchema = z.object({
   startsAt: z.string().datetime(),
   endsAt: z.string().datetime(),
-  reason: z.string().min(3).max(500),
+  reason: z.string().trim().min(3).max(500),
 });
 
-electionsRouter.patch('/admin/elections/:id/schedule', requireRole('ADMIN'), async (req: AuthRequest, res) => {
-  const parsed = updateScheduleSchema.safeParse(req.body);
+async function handleScheduleChange(req: AuthRequest, res: Response) {
+  const parsed = scheduleSchema.safeParse(req.body);
   if (!parsed.success) {
-    return sendError(res, 400, 'INVALID_INPUT', 'Provide startsAt, endsAt, and a reason');
+    return sendError(res, 400, 'INVALID_INPUT', 'Provide startsAt, endsAt (ISO-8601) and a reason');
   }
+  const outcome = await updateSchedule(req.params.id as string, req.user!.id, parsed.data);
+  if ('error' in outcome) return sendError(res, outcome.error[0], outcome.error[1], outcome.error[2]);
+  return sendOk(res, outcome.data);
+}
 
-  const { startsAt, endsAt, reason } = parsed.data;
-  if (new Date(endsAt) <= new Date(startsAt)) {
-    return sendError(res, 400, 'INVALID_SCHEDULE', 'endsAt must be after startsAt');
-  }
+electionsRouter.patch('/admin/elections/:id/schedule', requireRole('ADMIN'), handleScheduleChange);
 
-  const electionId = req.params.id;
-  const updated = await withTransaction(async (client) => {
-    const cur = await client.query(`SELECT status, starts_at, ends_at FROM elections WHERE id = $1 FOR UPDATE`, [electionId]);
-    if (cur.rows.length === 0) return { error: [404, 'NOT_FOUND', 'Election not found'] as const };
-    if (!['DRAFT', 'SCHEDULED'].includes(cur.rows[0].status)) {
-      return { error: [409, 'INVALID_STATE', 'Schedule can only be modified in DRAFT or SCHEDULED state'] as const };
-    }
-
-    const upd = await client.query(
-      `UPDATE elections SET starts_at = $1, ends_at = $2, updated_at = now()
-       WHERE id = $3 RETURNING id, title, starts_at, ends_at, status`,
-      [startsAt, endsAt, electionId]
-    );
-    await client.query(
-      `INSERT INTO audit_logs (actor_id, election_id, action, entity_id, detail)
-       VALUES ($1, $2, 'ELECTION_SCHEDULE_UPDATED', $2, $3::jsonb)`,
-      [req.user!.id, electionId, JSON.stringify({ previous: cur.rows[0], next: { startsAt, endsAt }, reason })]
-    );
-    return { data: upd.rows[0] };
-  });
-
-  if ('error' in updated) {
-    return sendError(res, updated.error[0], updated.error[1], updated.error[2]);
-  }
-  return sendOk(res, updated.data);
+// Spec: PATCH /admin/elections/:id. Title edits are free in DRAFT/SCHEDULED; timing needs a reason.
+const patchElectionSchema = z.object({
+  title: z.string().trim().min(3).max(200).optional(),
+  startsAt: z.string().datetime().optional(),
+  endsAt: z.string().datetime().optional(),
+  reason: z.string().trim().min(3).max(500).optional(),
 });
 
-// Admin: Transition election lifecycle state
+electionsRouter.patch('/admin/elections/:id', requireRole('ADMIN'), async (req: AuthRequest, res) => {
+  const parsed = patchElectionSchema.safeParse(req.body);
+  if (!parsed.success) return sendError(res, 400, 'INVALID_INPUT', 'Invalid election fields');
+  const { title, startsAt, endsAt, reason } = parsed.data;
+  const electionId = req.params.id as string;
+
+  if (title) {
+    const upd = await withTransaction(async (client) => {
+      const cur = await client.query(`SELECT status, title FROM elections WHERE id = $1 FOR UPDATE`, [electionId]);
+      if (cur.rows.length === 0) return { error: [404, 'NOT_FOUND', 'Election not found'] as const };
+      if (!['DRAFT', 'SCHEDULED'].includes(cur.rows[0].status)) {
+        return { error: [409, 'INVALID_STATE', 'Title can only be edited in DRAFT or SCHEDULED state'] as const };
+      }
+      await client.query(`UPDATE elections SET title = $1, updated_at = now() WHERE id = $2`, [title, electionId]);
+      await client.query(
+        `INSERT INTO audit_logs (actor_id, election_id, action, entity_id, detail)
+         VALUES ($1, $2, 'ELECTION_TITLE_UPDATED', $2, $3::jsonb)`,
+        [req.user!.id, electionId, JSON.stringify({ previous: cur.rows[0].title, next: title })]
+      );
+      return { ok: true };
+    });
+    if ('error' in upd) return sendError(res, upd.error[0], upd.error[1], upd.error[2]);
+  }
+
+  if (startsAt || endsAt) {
+    if (!startsAt || !endsAt || !reason) {
+      return sendError(res, 400, 'INVALID_INPUT', 'Timing changes need startsAt, endsAt and a reason');
+    }
+    const outcome = await updateSchedule(electionId, req.user!.id, { startsAt, endsAt, reason });
+    if ('error' in outcome) return sendError(res, outcome.error[0], outcome.error[1], outcome.error[2]);
+    return sendOk(res, outcome.data);
+  }
+
+  const fresh = await pool.query(`SELECT id, title, starts_at, ends_at, status, published_at FROM elections WHERE id = $1`, [electionId]);
+  if (title) await broadcastElectionUpdate(electionId, 'election.status_changed');
+  return sendOk(res, fresh.rows[0] ?? null);
+});
+
+// Admin: lifecycle transitions. /status is what the current admin UI calls; /open, /close and
+// /publish are the routes named in the spec (section 9). All share one guarded implementation.
 const transitionSchema = z.object({
   status: z.enum(['SCHEDULED', 'OPEN', 'CLOSED', 'PUBLISHED']),
   reason: z.string().max(500).optional(),
+  reconciled: z.boolean().optional(),
 });
+
+async function runTransition(
+  req: AuthRequest,
+  res: Response,
+  target: ElectionStatus,
+  extra: { reason?: string; reconciled?: boolean }
+) {
+  const outcome = await transitionElection(req.params.id as string, target, req.user!.id, extra);
+  if ('error' in outcome) return sendError(res, outcome.error[0], outcome.error[1], outcome.error[2]);
+  return sendOk(res, outcome.data);
+}
 
 electionsRouter.post('/admin/elections/:id/status', requireRole('ADMIN'), async (req: AuthRequest, res) => {
   const parsed = transitionSchema.safeParse(req.body);
   if (!parsed.success) {
     return sendError(res, 400, 'INVALID_INPUT', 'Provide target status (SCHEDULED, OPEN, CLOSED, PUBLISHED)');
   }
-
-  const electionId = req.params.id;
-  const targetStatus = parsed.data.status;
-
-  const outcome = await withTransaction(async (client) => {
-    const elRes = await client.query(`SELECT * FROM elections WHERE id = $1 FOR UPDATE`, [electionId]);
-    if (elRes.rows.length === 0) return { error: [404, 'NOT_FOUND', 'Election not found'] as const };
-
-    const current = elRes.rows[0];
-    const allowed = VALID_TRANSITIONS[current.status] || [];
-    if (!allowed.includes(targetStatus)) {
-      return { error: [409, 'INVALID_TRANSITION', `Cannot transition from ${current.status} to ${targetStatus}`] as const };
-    }
-
-    // Require at least 2 active candidates before opening
-    if (targetStatus === 'OPEN') {
-      const candCount = await client.query(
-        `SELECT COUNT(*)::int AS count FROM candidates WHERE election_id = $1 AND is_active = true`,
-        [electionId]
-      );
-      if (candCount.rows[0].count < 2) {
-        return { error: [409, 'INSUFFICIENT_CANDIDATES', 'At least 2 active candidates are required to open voting'] as const };
-      }
-    }
-
-    const publishedAt = targetStatus === 'PUBLISHED' ? new Date().toISOString() : current.published_at;
-    const upd = await client.query(
-      `UPDATE elections
-       SET status = $1, published_at = $2, updated_at = now()
-       WHERE id = $3
-       RETURNING id, title, starts_at, ends_at, status, published_at`,
-      [targetStatus, publishedAt, electionId]
-    );
-
-    await client.query(
-      `INSERT INTO audit_logs (actor_id, election_id, action, entity_id, detail)
-       VALUES ($1, $2, 'ELECTION_STATUS_CHANGED', $2, $3::jsonb)`,
-      [req.user!.id, electionId, JSON.stringify({ from: current.status, to: targetStatus, reason: parsed.data.reason || null })]
-    );
-
-    return { data: upd.rows[0] };
-  });
-
-  if ('error' in outcome) {
-    return sendError(res, outcome.error[0], outcome.error[1], outcome.error[2]);
-  }
-
-  await broadcastElectionUpdate(electionId, 'election.status_changed');
-  return sendOk(res, outcome.data);
+  return runTransition(req, res, parsed.data.status, parsed.data);
 });
+
+const transitionBody = z.object({ reason: z.string().max(500).optional(), reconciled: z.boolean().optional() });
+
+for (const [path, target] of [
+  ['schedule-start', 'SCHEDULED'],
+  ['open', 'OPEN'],
+  ['close', 'CLOSED'],
+  ['publish', 'PUBLISHED'],
+] as const) {
+  electionsRouter.post(`/admin/elections/:id/${path}`, requireRole('ADMIN'), async (req: AuthRequest, res) => {
+    const parsed = transitionBody.safeParse(req.body ?? {});
+    if (!parsed.success) return sendError(res, 400, 'INVALID_INPUT', 'Invalid request body');
+    return runTransition(req, res, target, parsed.data);
+  });
+}
 
 // Admin: Register candidate
 const createCandidateSchema = z.object({

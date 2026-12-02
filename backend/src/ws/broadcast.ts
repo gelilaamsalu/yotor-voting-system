@@ -1,8 +1,17 @@
 import { WebSocket } from 'ws';
-import { wss } from '../server';
+import { getWss } from './registry';
 import { pool } from '../db/pool';
 
+// A failed broadcast must never turn an already-committed write into an error response.
 export async function broadcastElectionUpdate(electionId: string, event: string) {
+  try {
+    await buildAndSend(electionId, event);
+  } catch (err) {
+    console.error('broadcast failed', err);
+  }
+}
+
+async function buildAndSend(electionId: string, event: string) {
   const elRes = await pool.query(
     `SELECT id, title, starts_at, ends_at, status, published_at FROM elections WHERE id = $1`,
     [electionId]
@@ -43,8 +52,11 @@ export async function broadcastElectionUpdate(electionId: string, event: string)
     results = candRes.rows;
   }
 
+  // Safe payload only: aggregate turnout, and candidate totals strictly after PUBLISHED (BR-07).
   const payload = JSON.stringify({
     event,
+    electionId,
+    revision: Date.now(),
     serverTime: new Date().toISOString(),
     election,
     turnout: {
@@ -55,6 +67,8 @@ export async function broadcastElectionUpdate(electionId: string, event: string)
     results,
   });
 
+  const wss = getWss();
+  if (!wss) return;
   wss.clients.forEach((client) => {
     if (client.readyState === WebSocket.OPEN) {
       client.send(payload);
