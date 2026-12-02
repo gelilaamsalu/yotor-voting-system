@@ -50,7 +50,9 @@ interface ManualEntry {
   reason: string | null;
   candidate_name: string;
   entered_by_name: string;
-  created_at: string;
+  entered_at: string;
+  corrects_batch_id?: string | null;
+  candidate_id?: string;
 }
 
 const NEXT_STATUS: Record<string, Array<'SCHEDULED' | 'OPEN' | 'CLOSED' | 'PUBLISHED'>> = {
@@ -89,6 +91,7 @@ export default function AdminConsolePage() {
   const [mvType, setMvType] = useState<'BATCH' | 'CORRECTION'>('BATCH');
   const [mvDelta, setMvDelta] = useState<number>(1);
   const [mvReason, setMvReason] = useState('');
+  const [mvCorrects, setMvCorrects] = useState('');
 
   async function checkAuthAndLoad() {
     const meRes = await fetch('/api/v1/auth/me');
@@ -186,10 +189,17 @@ export default function AdminConsolePage() {
   async function handleTransition(targetStatus: 'SCHEDULED' | 'OPEN' | 'CLOSED' | 'PUBLISHED') {
     if (!selectedId) return;
     setBanner(null);
+    // BR-09: publishing needs the admin's explicit confirmation that the physical tally is reconciled.
+    if (
+      targetStatus === 'PUBLISHED' &&
+      !window.confirm('Confirm the physical ballot tally has been reconciled. Publishing makes candidate totals public and cannot be undone.')
+    ) {
+      return;
+    }
     const res = await fetch(`/api/v1/admin/elections/${selectedId}/status`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ status: targetStatus }),
+      body: JSON.stringify({ status: targetStatus, reconciled: targetStatus === 'PUBLISHED' ? true : undefined }),
     });
     const body = await res.json();
     if (!res.ok) {
@@ -197,6 +207,40 @@ export default function AdminConsolePage() {
       return;
     }
     setBanner({ type: 'ok', msg: `Election status updated to ${targetStatus}.` });
+    await loadElections(selectedId);
+  }
+
+  async function handleChangeSchedule() {
+    if (!selectedId || !detail) return;
+    const isOpen = detail.election.status === 'OPEN';
+    const defEnd = new Date(detail.election.ends_at).toISOString().slice(0, 16);
+    const newEnd = window.prompt('New end time (UTC, YYYY-MM-DDTHH:MM)', defEnd);
+    if (!newEnd) return;
+    let newStart = detail.election.starts_at;
+    if (!isOpen) {
+      const defStart = new Date(detail.election.starts_at).toISOString().slice(0, 16);
+      const answer = window.prompt('New start time (UTC, YYYY-MM-DDTHH:MM)', defStart);
+      if (!answer) return;
+      newStart = new Date(answer + 'Z').toISOString();
+    }
+    const reason = window.prompt('Reason for the schedule change (required, audited)');
+    if (!reason) return;
+    setBanner(null);
+    const res = await fetch(`/api/v1/admin/elections/${selectedId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        startsAt: new Date(newStart).toISOString(),
+        endsAt: new Date(newEnd + 'Z').toISOString(),
+        reason,
+      }),
+    });
+    const body = await res.json();
+    if (!res.ok) {
+      setBanner({ type: 'err', msg: body.error?.message || 'Schedule change failed' });
+      return;
+    }
+    setBanner({ type: 'ok', msg: 'Schedule updated; public displays refresh automatically.' });
     await loadElections(selectedId);
   }
 
@@ -238,6 +282,7 @@ export default function AdminConsolePage() {
         entryType: mvType,
         voteDelta: Number(mvDelta),
         reason: mvReason || undefined,
+        correctsBatchId: mvType === 'CORRECTION' ? mvCorrects || undefined : undefined,
       }),
     });
     const body = await res.json();
@@ -247,6 +292,7 @@ export default function AdminConsolePage() {
     }
     setMvBatchRef('');
     setMvReason('');
+    setMvCorrects('');
     setBanner({ type: 'ok', msg: `Recorded ${mvType} (${mvDelta > 0 ? `+${mvDelta}` : mvDelta} votes).` });
     await loadDetail(selectedId);
   }
@@ -351,6 +397,14 @@ export default function AdminConsolePage() {
                         Advance to {st}
                       </button>
                     ))}
+                    {['DRAFT', 'SCHEDULED', 'OPEN'].includes(detail.election.status) && (
+                      <button
+                        onClick={handleChangeSchedule}
+                        className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 text-sm cursor-pointer"
+                      >
+                        {detail.election.status === 'OPEN' ? 'Extend End Time' : 'Change Schedule'}
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -588,6 +642,28 @@ export default function AdminConsolePage() {
                   <option value="BATCH">BATCH (+)</option>
                   <option value="CORRECTION">CORRECTION (+/-)</option>
                 </select>
+
+                {mvType === 'CORRECTION' && (
+                  <select
+                    required
+                    value={mvCorrects}
+                    onChange={(e) => {
+                      setMvCorrects(e.target.value);
+                      const orig = ledger.find((m) => m.id === e.target.value);
+                      if (orig?.candidate_id) setMvCandidateId(orig.candidate_id);
+                    }}
+                    className="md:col-span-3 px-3 py-2 rounded-lg bg-slate-950 border border-amber-500/50 text-white text-sm"
+                  >
+                    <option value="">Original batch to correct...</option>
+                    {ledger
+                      .filter((m) => m.entry_type === 'BATCH')
+                      .map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.batch_reference} — {m.candidate_name} (+{m.vote_delta})
+                        </option>
+                      ))}
+                  </select>
+                )}
 
                 <input
                   type="number"

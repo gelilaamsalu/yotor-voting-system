@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import type { PoolClient } from 'pg';
 import crypto from 'crypto';
 import multer from 'multer';
 import ExcelJS from 'exceljs';
@@ -17,6 +18,24 @@ function generateActivationToken(): string {
 
 function sha256Hex(value: string): string {
   return crypto.createHash('sha256').update(value).digest('hex');
+}
+
+const MAX_IMPORT_ROWS = 5000;
+
+/** Issues a fresh single-use token and revokes any older unused ones for the same user. */
+async function issueActivationToken(client: PoolClient, userId: string): Promise<string> {
+  await client.query(
+    `UPDATE account_tokens SET used_at = now()
+     WHERE user_id = $1 AND purpose = 'ACTIVATE' AND used_at IS NULL`,
+    [userId]
+  );
+  const token = generateActivationToken();
+  await client.query(
+    `INSERT INTO account_tokens (user_id, token_hash, purpose, expires_at)
+     VALUES ($1, $2, 'ACTIVATE', now() + interval '72 hours')`,
+    [userId, sha256Hex(token)]
+  );
+  return token;
 }
 
 interface ParsedVoterRow {
@@ -45,7 +64,11 @@ votersRouter.post(
     }
 
     const workbook = new ExcelJS.Workbook();
-    await workbook.xlsx.load(req.file.buffer as unknown as ArrayBuffer);
+    try {
+      await workbook.xlsx.load(req.file.buffer as unknown as ArrayBuffer);
+    } catch {
+      return sendError(res, 400, 'INVALID_FILE', 'The uploaded file is not a valid .xlsx workbook');
+    }
     const sheet = workbook.worksheets[0];
     if (!sheet) {
       return sendError(res, 400, 'EMPTY_WORKBOOK', 'Uploaded Excel file has no worksheets');
@@ -57,6 +80,10 @@ votersRouter.post(
       const key = String(cell.value || '').trim().toLowerCase();
       if (key) colMap[key] = colNumber;
     });
+
+    if (sheet.actualRowCount > MAX_IMPORT_ROWS + 1) {
+      return sendError(res, 400, 'TOO_MANY_ROWS', `A maximum of ${MAX_IMPORT_ROWS} voters can be imported at once`);
+    }
 
     if (!colMap['full_name'] || !colMap['email']) {
       return sendError(res, 400, 'MISSING_COLUMNS', 'Spreadsheet must include "full_name" and "email" columns');
@@ -113,11 +140,15 @@ votersRouter.post(
     await withTransaction(async (client) => {
       for (const r of validRows) {
         const userRes = await client.query(
-          `SELECT id, full_name, email, status FROM users WHERE email = $1`,
+          `SELECT id, full_name, email, status, role FROM users WHERE lower(email) = lower($1)`,
           [r.email]
         );
 
         let user = userRes.rows[0];
+        if (user && user.role !== 'VOTER') {
+          errors.push({ row: r.rowNumber, email: r.email, reason: 'Email belongs to a non-voter account' });
+          continue;
+        }
         if (!user) {
           const ins = await client.query(
             `INSERT INTO users (full_name, email, role, status)
@@ -138,13 +169,8 @@ votersRouter.post(
 
         let activationToken: string | undefined;
         if (user.status === 'INVITED') {
-          activationToken = generateActivationToken();
-          const tokenHash = sha256Hex(activationToken);
-          await client.query(
-            `INSERT INTO account_tokens (user_id, token_hash, purpose, expires_at)
-             VALUES ($1, $2, 'ACTIVATE', now() + interval '72 hours')`,
-            [user.id, tokenHash]
-          );
+          activationToken = await issueActivationToken(client, user.id);
+
         }
 
         importedVoters.push({
@@ -176,6 +202,41 @@ votersRouter.post(
     });
   }
 );
+
+// Admin: (re)issue activation links for voters who have not activated yet.
+// No mail transport is configured in this project, so the links are returned for the admin to
+// distribute; plug an SMTP sender in at the marked line to deliver them by email (spec section 2).
+votersRouter.post('/admin/elections/:id/invitations', requireRole('ADMIN'), async (req: AuthRequest, res) => {
+  const electionId = req.params.id as string;
+  const el = await pool.query(`SELECT status FROM elections WHERE id = $1`, [electionId]);
+  if (el.rows.length === 0) return sendError(res, 404, 'NOT_FOUND', 'Election not found');
+  if (['CLOSED', 'PUBLISHED'].includes(el.rows[0].status)) {
+    return sendError(res, 409, 'INVALID_STATE', 'Invitations cannot be sent for a closed or published election');
+  }
+
+  const invitations = await withTransaction(async (client) => {
+    const pending = await client.query(
+      `SELECT u.id, u.full_name, u.email
+       FROM voter_eligibility ve JOIN users u ON u.id = ve.user_id
+       WHERE ve.election_id = $1 AND ve.eligible = true AND u.status = 'INVITED' AND u.role = 'VOTER'`,
+      [electionId]
+    );
+    const out: Array<{ userId: string; fullName: string; email: string; activationToken: string }> = [];
+    for (const u of pending.rows) {
+      const activationToken = await issueActivationToken(client, u.id);
+      out.push({ userId: u.id, fullName: u.full_name, email: u.email, activationToken });
+    }
+    await client.query(
+      `INSERT INTO audit_logs (actor_id, election_id, action, entity_id, detail)
+       VALUES ($1, $2, 'INVITATIONS_ISSUED', $2, $3::jsonb)`,
+      [req.user!.id, electionId, JSON.stringify({ count: out.length })]
+    );
+    return out;
+  });
+
+  // TODO(email): send `${FRONTEND_ORIGIN}/activate?token=${activationToken}` to each address here.
+  return sendOk(res, { issuedCount: invitations.length, voters: invitations });
+});
 
 // Voter: List assigned elections
 votersRouter.get('/voter/elections', requireRole('VOTER'), async (req: AuthRequest, res) => {
@@ -273,9 +334,10 @@ votersRouter.post('/voter/elections/:id/ballot', requireRole('VOTER'), async (re
       return { error: [409, 'ELECTION_NOT_OPEN', 'Voting is not currently open'] as const };
     }
 
-    const now = new Date();
-    if (now < new Date(election.starts_at) || now > new Date(election.ends_at)) {
-      return { error: [409, 'OUTSIDE_WINDOW', 'Current server time is outside the scheduled voting window'] as const };
+    // BR-01/BR-02: status OPEN is the gate. The admin may open early; the end time is still enforced
+    // (the scheduler closes the election shortly after ends_at).
+    if (new Date() > new Date(election.ends_at)) {
+      return { error: [409, 'OUTSIDE_WINDOW', 'The scheduled voting period has ended'] as const };
     }
 
     const eligRes = await client.query(
@@ -323,7 +385,7 @@ votersRouter.post('/voter/elections/:id/ballot', requireRole('VOTER'), async (re
     return sendError(res, outcome.error[0], outcome.error[1], outcome.error[2]);
   }
 
-  await broadcastElectionUpdate(electionId, 'turnout.updated');
+  await broadcastElectionUpdate(electionId, 'election.counts_changed');
 
   return sendOk(res, {
     electionId,

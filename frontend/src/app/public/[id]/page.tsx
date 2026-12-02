@@ -33,13 +33,21 @@ export default function PublicDisplayPage() {
   const electionId = params.id;
   const [data, setData] = useState<PublicPayload | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
+  // Difference between the server clock and this device's clock, so the countdown follows server time.
+  const [clockOffsetMs, setClockOffsetMs] = useState(0);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  function applySnapshot(next: PublicPayload) {
+    setClockOffsetMs(new Date(next.serverTime).getTime() - Date.now());
+    setData(next);
+  }
 
   async function fetchSnapshot() {
     if (!electionId) return;
     const res = await fetch(`/api/v1/elections/${electionId}/public`);
     if (res.ok) {
       const body = await res.json();
-      setData(body.data);
+      applySnapshot(body.data);
     }
   }
 
@@ -55,18 +63,17 @@ export default function PublicDisplayPage() {
         : `${window.location.hostname}:4000`;
       ws = new WebSocket(`${proto}//${host}/ws`);
 
-      ws.onopen = () => setWsConnected(true);
+      ws.onopen = () => {
+        setWsConnected(true);
+        fetchSnapshot();
+      };
       ws.onclose = () => setWsConnected(false);
       ws.onmessage = (event) => {
         try {
           const msg = JSON.parse(event.data);
-          if (msg.election?.id === electionId) {
-            setData({
-              serverTime: msg.serverTime,
-              election: msg.election,
-              turnout: msg.turnout,
-              results: msg.results,
-            });
+          // Events only say "something changed": refetch the authoritative snapshot (spec section 11).
+          if (msg.election?.id === electionId || msg.electionId === electionId) {
+            fetchSnapshot();
           }
         } catch {
           // ignore non-election heartbeat messages
@@ -85,6 +92,11 @@ export default function PublicDisplayPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [electionId]);
 
+  useEffect(() => {
+    const t = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, []);
+
   if (!data) {
     return (
       <main className="min-h-screen bg-slate-950 text-white flex items-center justify-center">
@@ -92,6 +104,12 @@ export default function PublicDisplayPage() {
       </main>
     );
   }
+
+  const msToStart = new Date(data.election.starts_at).getTime() - (nowMs + clockOffsetMs);
+  const showCountdown = ['DRAFT', 'SCHEDULED'].includes(data.election.status);
+  const pad = (n: number) => String(Math.floor(n)).padStart(2, '0');
+  const total = Math.max(0, Math.floor(msToStart / 1000));
+  const countdown = `${pad(total / 86400)}d ${pad((total % 86400) / 3600)}h ${pad((total % 3600) / 60)}m ${pad(total % 60)}s`;
 
   const maxVotes = Math.max(1, ...(data.results || []).map((r) => r.combined_votes));
 
@@ -121,6 +139,18 @@ export default function PublicDisplayPage() {
           </div>
         </div>
       </header>
+
+      {showCountdown && (
+        <section className="my-8 bg-slate-900 border border-amber-500/30 rounded-3xl p-8 text-center">
+          <div className="text-sm uppercase tracking-widest text-amber-400 font-semibold">
+            {msToStart > 0 ? 'Voting opens in' : 'Voting is about to open'}
+          </div>
+          <div className="text-6xl lg:text-8xl font-black mt-3 font-mono text-white">{countdown}</div>
+          <div className="text-sm text-slate-400 mt-3">
+            Scheduled start: {new Date(data.election.starts_at).toLocaleString()}
+          </div>
+        </section>
+      )}
 
       {/* Center Turnout KPIs */}
       <section className="my-8 grid grid-cols-1 md:grid-cols-3 gap-6">
@@ -157,7 +187,9 @@ export default function PublicDisplayPage() {
         {data.election.status !== 'PUBLISHED' || !data.results ? (
           <div className="py-10 text-center space-y-2">
             <div className="text-2xl font-bold text-slate-200">
-              Candidate Tallies Sealed Until Official Publication
+              {data.election.status === 'CLOSED'
+                ? 'Voting Closed — Verification in Progress'
+                : 'Candidate Tallies Sealed Until Official Publication'}
             </div>
             <p className="text-slate-400">
               Live turnout updates automatically while voting and physical ballot reconciliation are in progress.

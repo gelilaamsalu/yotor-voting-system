@@ -5,7 +5,8 @@ dotenv.config();
 
 export const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
-  ssl: { rejectUnauthorized: false },
+  // Hosted Postgres (Neon, Supabase, ...) needs TLS; set DATABASE_SSL=false for a local server.
+  ssl: process.env.DATABASE_SSL === 'false' ? false : { rejectUnauthorized: false },
 });
 
 export async function withTransaction<T>(
