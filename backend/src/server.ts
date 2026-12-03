@@ -55,8 +55,9 @@ app.use('/api/v1', reportsRouter);
 app.use((_req: Request, res: Response) => sendError(res, 404, 'NOT_FOUND', 'Route not found'));
 // eslint-disable-next-line @typescript-eslint/no-unused-vars
 app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
-  const e = err as { type?: string; status?: number };
+  const e = err as { type?: string; status?: number; code?: string };
   if (e?.type === 'entity.parse.failed') return sendError(res, 400, 'INVALID_JSON', 'Malformed JSON body');
+  if (e?.code === '22P02') return sendError(res, 400, 'INVALID_ID', 'Malformed identifier');
   if (e?.type === 'entity.too.large') return sendError(res, 413, 'TOO_LARGE', 'Request body too large');
   console.error('Unhandled error', err);
   return sendError(res, 500, 'INTERNAL_ERROR', 'Unexpected server error');

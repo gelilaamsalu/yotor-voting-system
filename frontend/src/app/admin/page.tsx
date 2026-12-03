@@ -269,6 +269,36 @@ export default function AdminConsolePage() {
     await loadDetail(selectedId);
   }
 
+  async function handleSendInvitations() {
+    if (!selectedId) return;
+    setBanner(null);
+    const res = await fetch(`/api/v1/admin/elections/${selectedId}/invitations`, { method: 'POST' });
+    const body = await res.json();
+    if (!res.ok) {
+      setBanner({ type: 'err', msg: body.error?.message || 'Could not issue invitations' });
+      return;
+    }
+    const d = body.data;
+    setBanner({
+      type: 'ok',
+      msg: d.emailConfigured
+        ? `Invitations emailed: ${d.emailed} of ${d.issuedCount}${d.failed.length ? `; ${d.failed.length} failed (links shown below)` : ''}.`
+        : `${d.issuedCount} new activation links issued (email is not configured, copy the links below).`,
+    });
+    if (d.voters?.length) {
+      setImportedVoters(
+        d.voters.map((v: { userId: string; fullName: string; email: string; activationToken: string }) => ({
+          userId: v.userId,
+          fullName: v.fullName,
+          email: v.email,
+          memberCode: null,
+          canVoteOnline: true,
+          activationToken: v.activationToken,
+        }))
+      );
+    }
+  }
+
   async function handleRecordManualVote(e: React.FormEvent) {
     e.preventDefault();
     if (!selectedId) return;
@@ -559,6 +589,13 @@ export default function AdminConsolePage() {
                     className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-sm cursor-pointer"
                   >
                     Upload & Generate Links
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleSendInvitations}
+                    className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-white text-sm cursor-pointer"
+                  >
+                    Send / Resend Invitations
                   </button>
                 </form>
 
