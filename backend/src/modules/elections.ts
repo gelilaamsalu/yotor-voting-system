@@ -5,6 +5,7 @@ import { pool, withTransaction } from '../db/pool';
 import { AuthRequest, requireRole } from '../middleware/auth';
 import { sendError, sendOk } from '../utils/http';
 import { broadcastElectionUpdate } from '../ws/broadcast';
+import { getPublicSnapshot } from '../services/publicSnapshot';
 import { ElectionStatus, transitionElection, updateSchedule } from '../services/electionState';
 
 export const electionsRouter = Router();
@@ -241,49 +242,8 @@ electionsRouter.post('/admin/elections/:id/candidates', requireRole('ADMIN'), as
 
 // Public safe status endpoint (strictly hides candidate results before PUBLISHED)
 electionsRouter.get('/elections/:id/public', async (req, res) => {
-  const electionId = req.params.id;
-  const elRes = await pool.query(
-    `SELECT id, title, starts_at, ends_at, status, published_at FROM elections WHERE id = $1`,
-    [electionId]
-  );
-  if (elRes.rows.length === 0) return sendError(res, 404, 'NOT_FOUND', 'Election not found');
-
-  const election = elRes.rows[0];
-  const onlineRes = await pool.query(`SELECT COUNT(*)::int AS count FROM online_ballots WHERE election_id = $1`, [electionId]);
-  const onsiteRes = await pool.query(`SELECT COALESCE(SUM(vote_delta), 0)::int AS count FROM manual_vote_batches WHERE election_id = $1`, [electionId]);
-
-  const onlineVotes = onlineRes.rows[0].count;
-  const onsiteVotes = onsiteRes.rows[0].count;
-
-  let results = null;
-  if (election.status === 'PUBLISHED') {
-    const candRes = await pool.query(
-      `SELECT c.id, c.full_name, c.display_order,
-              COALESCE(ob.online_count, 0)::int AS online_votes,
-              COALESCE(mb.onsite_count, 0)::int AS onsite_votes,
-              (COALESCE(ob.online_count, 0) + COALESCE(mb.onsite_count, 0))::int AS combined_votes
-       FROM candidates c
-       LEFT JOIN (
-         SELECT candidate_id, COUNT(*) AS online_count FROM online_ballots WHERE election_id = $1 GROUP BY candidate_id
-       ) ob ON ob.candidate_id = c.id
-       LEFT JOIN (
-         SELECT candidate_id, SUM(vote_delta) AS onsite_count FROM manual_vote_batches WHERE election_id = $1 GROUP BY candidate_id
-       ) mb ON mb.candidate_id = c.id
-       WHERE c.election_id = $1 AND c.is_active = true
-       ORDER BY c.display_order ASC, c.full_name ASC`,
-      [electionId]
-    );
-    results = candRes.rows;
-  }
-
-  return sendOk(res, {
-    serverTime: new Date().toISOString(),
-    election,
-    turnout: {
-      onlineVotes,
-      onsiteVotes,
-      combinedVotes: onlineVotes + onsiteVotes,
-    },
-    results,
-  });
+  const snapshot = await getPublicSnapshot(req.params.id as string);
+  if (!snapshot) return sendError(res, 404, 'NOT_FOUND', 'Election not found');
+  res.setHeader('Cache-Control', 'no-store');
+  return sendOk(res, snapshot);
 });

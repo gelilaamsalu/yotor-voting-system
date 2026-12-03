@@ -120,3 +120,32 @@ CREATE TABLE IF NOT EXISTS account_tokens (
   expires_at timestamptz NOT NULL,
   used_at    timestamptz
 );
+
+-- ---------------------------------------------------------------------------------------------
+-- Supabase hardening. Supabase publishes the `public` schema through its Data API (anon key), so
+-- without Row Level Security anyone holding the public anon key could read users, password hashes
+-- and ballots. The API server connects with a privileged role that bypasses RLS, so enabling RLS
+-- with NO policies blocks the Data API while leaving this application unaffected. Harmless on a
+-- plain PostgreSQL server.
+-- ---------------------------------------------------------------------------------------------
+ALTER TABLE users                ENABLE ROW LEVEL SECURITY;
+ALTER TABLE elections            ENABLE ROW LEVEL SECURITY;
+ALTER TABLE candidates           ENABLE ROW LEVEL SECURITY;
+ALTER TABLE voter_eligibility    ENABLE ROW LEVEL SECURITY;
+ALTER TABLE voter_participation  ENABLE ROW LEVEL SECURITY;
+ALTER TABLE online_ballots       ENABLE ROW LEVEL SECURITY;
+ALTER TABLE manual_vote_batches  ENABLE ROW LEVEL SECURITY;
+ALTER TABLE audit_logs           ENABLE ROW LEVEL SECURITY;
+ALTER TABLE account_tokens       ENABLE ROW LEVEL SECURITY;
+
+DO $$
+DECLARE r text;
+BEGIN
+  FOREACH r IN ARRAY ARRAY['anon', 'authenticated'] LOOP
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) THEN
+      EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA public FROM %I', r);
+      EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM %I', r);
+      EXECUTE format('REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM %I', r);
+    END IF;
+  END LOOP;
+END $$;

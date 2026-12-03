@@ -7,6 +7,7 @@ import { z } from 'zod';
 import { pool, withTransaction } from '../db/pool';
 import { AuthRequest, requireRole } from '../middleware/auth';
 import { sendError, sendOk } from '../utils/http';
+import { appBaseUrl, mailEnabled, sendActivationEmail } from '../services/mailer';
 import { broadcastElectionUpdate } from '../ws/broadcast';
 
 export const votersRouter = Router();
@@ -204,11 +205,11 @@ votersRouter.post(
 );
 
 // Admin: (re)issue activation links for voters who have not activated yet.
-// No mail transport is configured in this project, so the links are returned for the admin to
-// distribute; plug an SMTP sender in at the marked line to deliver them by email (spec section 2).
+// Emails them when SMTP_HOST is configured (see .env.example); otherwise the links are returned
+// to the admin to distribute by hand.
 votersRouter.post('/admin/elections/:id/invitations', requireRole('ADMIN'), async (req: AuthRequest, res) => {
   const electionId = req.params.id as string;
-  const el = await pool.query(`SELECT status FROM elections WHERE id = $1`, [electionId]);
+  const el = await pool.query(`SELECT status, title FROM elections WHERE id = $1`, [electionId]);
   if (el.rows.length === 0) return sendError(res, 404, 'NOT_FOUND', 'Election not found');
   if (['CLOSED', 'PUBLISHED'].includes(el.rows[0].status)) {
     return sendError(res, 409, 'INVALID_STATE', 'Invitations cannot be sent for a closed or published election');
@@ -234,8 +235,49 @@ votersRouter.post('/admin/elections/:id/invitations', requireRole('ADMIN'), asyn
     return out;
   });
 
-  // TODO(email): send `${FRONTEND_ORIGIN}/activate?token=${activationToken}` to each address here.
-  return sendOk(res, { issuedCount: invitations.length, voters: invitations });
+  // Deliver by email when SMTP is configured; otherwise (or if a send fails) hand the links to the admin.
+  const failed: Array<{ email: string; reason: string }> = [];
+  let emailed = 0;
+  if (mailEnabled()) {
+    const title = el.rows[0].title as string;
+    for (let i = 0; i < invitations.length; i += 5) {
+      const chunk = invitations.slice(i, i + 5);
+      const results = await Promise.allSettled(
+        chunk.map((v) =>
+          sendActivationEmail({ to: v.email, fullName: v.fullName, electionTitle: title, token: v.activationToken })
+        )
+      );
+      results.forEach((r, idx) => {
+        if (r.status === 'fulfilled') emailed += 1;
+        else failed.push({ email: chunk[idx].email, reason: 'Email could not be delivered' });
+      });
+    }
+    await pool.query(
+      `INSERT INTO audit_logs (actor_id, election_id, action, entity_id, detail)
+       VALUES ($1, $2, 'INVITATIONS_EMAILED', $2, $3::jsonb)`,
+      [req.user!.id, electionId, JSON.stringify({ emailed, failed: failed.length })]
+    );
+  }
+
+  const failedEmails = new Set(failed.map((f) => f.email));
+  const linksForAdmin = invitations
+    .filter((v) => !mailEnabled() || failedEmails.has(v.email))
+    .map((v) => ({
+      userId: v.userId,
+      fullName: v.fullName,
+      email: v.email,
+      activationToken: v.activationToken,
+      activationLink: `${appBaseUrl()}/activate?token=${v.activationToken}`,
+    }));
+
+  return sendOk(res, {
+    issuedCount: invitations.length,
+    emailConfigured: mailEnabled(),
+    emailed,
+    failed,
+    // Links are returned only when email is not configured, or for addresses that failed.
+    voters: linksForAdmin,
+  });
 });
 
 // Voter: List assigned elections
@@ -388,6 +430,7 @@ votersRouter.post('/voter/elections/:id/ballot', requireRole('VOTER'), async (re
   await broadcastElectionUpdate(electionId, 'election.counts_changed');
 
   return sendOk(res, {
+    status: 'RECORDED',
     electionId,
     hasVoted: true,
     castAt: outcome.castAt,
