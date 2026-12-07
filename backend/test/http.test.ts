@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { rateLimit, signSession, verifySession } from '../src/utils/http';
+import { rateLimit, requireTrustedOrigin, signSession, verifySession } from '../src/utils/http';
 
 test('session round-trips and carries role', () => {
   const token = signSession({ userId: 'u1', role: 'ADMIN' });
@@ -36,4 +36,38 @@ test('rate limiter blocks after max attempts', () => {
   for (let i = 0; i < 4; i++) limiter(req, res, () => { passed++; });
   assert.equal(passed, 2);
   assert.equal(status, 429);
+});
+
+function runOriginCheck(origin: string | undefined, method = 'POST') {
+  let status = 0;
+  let passed = false;
+  const res: any = { status(c: number) { status = c; return this; }, json() { return this; } };
+  const req: any = { method, get: (h: string) => (h.toLowerCase() === 'origin' ? origin : undefined) };
+  requireTrustedOrigin(req, res, () => { passed = true; });
+  return { status, passed };
+}
+
+test('origin check: configured origin passes, unknown origin is blocked', () => {
+  process.env.FRONTEND_ORIGIN = 'https://app.example.org';
+  process.env.NODE_ENV = 'production';
+  assert.equal(runOriginCheck('https://app.example.org').passed, true);
+  const bad = runOriginCheck('https://evil.example.com');
+  assert.equal(bad.passed, false);
+  assert.equal(bad.status, 403);
+});
+
+test('origin check: localhost origins are accepted only outside production', () => {
+  process.env.FRONTEND_ORIGIN = 'https://app.example.org';
+  process.env.NODE_ENV = 'production';
+  assert.equal(runOriginCheck('https://localhost:3000').passed, false);
+  process.env.NODE_ENV = 'development';
+  assert.equal(runOriginCheck('https://localhost:3000').passed, true);
+  assert.equal(runOriginCheck('http://127.0.0.1:3000').passed, true);
+  assert.equal(runOriginCheck('https://localhost.evil.com').passed, false);
+});
+
+test('origin check: GET and requests without Origin are not blocked', () => {
+  process.env.NODE_ENV = 'production';
+  assert.equal(runOriginCheck('https://evil.example.com', 'GET').passed, true);
+  assert.equal(runOriginCheck(undefined).passed, true);
 });

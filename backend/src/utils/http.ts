@@ -92,5 +92,11 @@ export function requireTrustedOrigin(req: Request, res: Response, next: NextFunc
   if (!origin) return next(); // non-browser clients (curl, tests) send no Origin; cookies still required
   const allowed = (process.env.FRONTEND_ORIGIN || 'http://localhost:3000').split(',').map((s) => s.trim());
   if (allowed.includes(origin)) return next();
+  // Development only: GitHub Codespaces and similar tunnels rewrite the browser's Origin header to
+  // https://localhost:<port>. In production only the addresses in FRONTEND_ORIGIN are accepted.
+  if (process.env.NODE_ENV !== 'production' && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
+    return next();
+  }
+  console.warn(`Rejected request origin ${origin} (allowed: ${allowed.join(', ')})`);
   return sendError(res, 403, 'BAD_ORIGIN', 'Request origin not allowed');
 }
