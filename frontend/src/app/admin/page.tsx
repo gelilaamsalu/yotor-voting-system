@@ -63,6 +63,13 @@ const NEXT_STATUS: Record<string, Array<'SCHEDULED' | 'OPEN' | 'CLOSED' | 'PUBLI
   PUBLISHED: [],
 };
 
+// <input type="datetime-local"> expects LOCAL time as YYYY-MM-DDTHH:MM (toISOString() would give UTC).
+function toLocalInput(iso: string | Date): string {
+  const d = new Date(iso);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
 export default function AdminConsolePage() {
   const router = useRouter();
   const [elections, setElections] = useState<Election[]>([]);
@@ -92,6 +99,12 @@ export default function AdminConsolePage() {
   const [mvDelta, setMvDelta] = useState<number>(1);
   const [mvReason, setMvReason] = useState('');
   const [mvCorrects, setMvCorrects] = useState('');
+
+  // Schedule editor (local time)
+  const [schedOpen, setSchedOpen] = useState(false);
+  const [schedStart, setSchedStart] = useState('');
+  const [schedEnd, setSchedEnd] = useState('');
+  const [schedReason, setSchedReason] = useState('');
 
   async function checkAuthAndLoad() {
     const meRes = await fetch('/api/v1/auth/me');
@@ -139,8 +152,8 @@ export default function AdminConsolePage() {
     // Set default schedule window (now -> +2 hours) for convenience
     const now = new Date();
     const twoHours = new Date(now.getTime() + 2 * 60 * 60 * 1000);
-    setStartsAt(now.toISOString().slice(0, 16));
-    setEndsAt(twoHours.toISOString().slice(0, 16));
+    setStartsAt(toLocalInput(now));
+    setEndsAt(toLocalInput(twoHours));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -210,29 +223,40 @@ export default function AdminConsolePage() {
     await loadElections(selectedId);
   }
 
-  async function handleChangeSchedule() {
-    if (!selectedId || !detail) return;
-    const isOpen = detail.election.status === 'OPEN';
-    const defEnd = new Date(detail.election.ends_at).toISOString().slice(0, 16);
-    const newEnd = window.prompt('New end time (UTC, YYYY-MM-DDTHH:MM)', defEnd);
-    if (!newEnd) return;
-    let newStart = detail.election.starts_at;
-    if (!isOpen) {
-      const defStart = new Date(detail.election.starts_at).toISOString().slice(0, 16);
-      const answer = window.prompt('New start time (UTC, YYYY-MM-DDTHH:MM)', defStart);
-      if (!answer) return;
-      newStart = new Date(answer + 'Z').toISOString();
+  function handleChangeSchedule() {
+    if (!detail) return;
+    setSchedStart(toLocalInput(detail.election.starts_at));
+    setSchedEnd(toLocalInput(detail.election.ends_at));
+    setSchedReason('');
+    setBanner(null);
+    setSchedOpen(true);
+  }
+
+  async function handleSaveSchedule(e: React.FormEvent) {
+    e.preventDefault();
+    if (!selectedId) return;
+    const start = new Date(schedStart);
+    const end = new Date(schedEnd);
+    if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
+      setBanner({ type: 'err', msg: 'Choose a valid start and end time.' });
+      return;
     }
-    const reason = window.prompt('Reason for the schedule change (required, audited)');
-    if (!reason) return;
+    if (end <= start) {
+      setBanner({ type: 'err', msg: 'The end time must be after the start time.' });
+      return;
+    }
+    if (schedReason.trim().length < 3) {
+      setBanner({ type: 'err', msg: 'Please give a reason (at least 3 characters).' });
+      return;
+    }
     setBanner(null);
     const res = await fetch(`/api/v1/admin/elections/${selectedId}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        startsAt: new Date(newStart).toISOString(),
-        endsAt: new Date(newEnd + 'Z').toISOString(),
-        reason,
+        startsAt: start.toISOString(),
+        endsAt: end.toISOString(),
+        reason: schedReason.trim(),
       }),
     });
     const body = await res.json();
@@ -240,6 +264,7 @@ export default function AdminConsolePage() {
       setBanner({ type: 'err', msg: body.error?.message || 'Schedule change failed' });
       return;
     }
+    setSchedOpen(false);
     setBanner({ type: 'ok', msg: 'Schedule updated; public displays refresh automatically.' });
     await loadElections(selectedId);
   }
@@ -436,6 +461,60 @@ export default function AdminConsolePage() {
                       </button>
                     )}
                   </div>
+                  {schedOpen && (
+                    <form
+                      onSubmit={handleSaveSchedule}
+                      className="mt-3 p-3 rounded-lg bg-slate-950 border border-slate-700 space-y-3"
+                    >
+                      <div className="text-xs text-slate-400">Times are in your local time zone.</div>
+                      <div className="grid grid-cols-2 gap-3">
+                        <label className="text-xs text-slate-400">
+                          Starts
+                          <input
+                            type="datetime-local"
+                            required
+                            value={schedStart}
+                            disabled={detail.election.status === 'OPEN'}
+                            onChange={(e) => setSchedStart(e.target.value)}
+                            className="mt-1 w-full px-2 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white text-sm disabled:opacity-50"
+                          />
+                        </label>
+                        <label className="text-xs text-slate-400">
+                          Ends
+                          <input
+                            type="datetime-local"
+                            required
+                            value={schedEnd}
+                            onChange={(e) => setSchedEnd(e.target.value)}
+                            className="mt-1 w-full px-2 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white text-sm"
+                          />
+                        </label>
+                      </div>
+                      <input
+                        type="text"
+                        required
+                        placeholder="Reason for the change (kept in the audit log)"
+                        value={schedReason}
+                        onChange={(e) => setSchedReason(e.target.value)}
+                        className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white text-sm"
+                      />
+                      <div className="flex gap-2">
+                        <button
+                          type="submit"
+                          className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-sm cursor-pointer"
+                        >
+                          Save Schedule
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSchedOpen(false)}
+                          className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 text-sm cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </form>
+                  )}
                 </div>
 
                 <div className="grid grid-cols-3 gap-3 text-center">
