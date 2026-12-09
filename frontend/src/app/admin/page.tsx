@@ -746,7 +746,11 @@ export default function AdminConsolePage() {
                   required
                   value={mvBatchRef}
                   onChange={(e) => setMvBatchRef(e.target.value)}
-                  placeholder="Batch Ref (e.g. BOX-A-01)"
+                  placeholder={
+                    mvType === 'CORRECTION'
+                      ? 'NEW unique ref for this correction (e.g. CORR-BOX-A-01-1)'
+                      : 'Batch Ref (e.g. BOX-A-01)'
+                  }
                   className="px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-white text-sm"
                 />
 
@@ -781,12 +785,23 @@ export default function AdminConsolePage() {
                   </select>
                 )}
 
+                {mvType === 'CORRECTION' && (
+                  <p className="md:col-span-3 text-xs text-amber-300">
+                    Enter the CHANGE, not the new total: to go from 20 to 18 type -2. Every correction needs its own new
+                    Batch Ref, and entries are never deleted, only offset by another correction.
+                  </p>
+                )}
+
                 <input
                   type="number"
                   required
                   value={mvDelta}
                   onChange={(e) => setMvDelta(Number(e.target.value))}
-                  placeholder="Vote delta"
+                  placeholder={
+                    mvType === 'CORRECTION'
+                      ? 'CHANGE in votes (-2 removes 2, 3 adds 3)'
+                      : 'Votes counted in this batch (e.g. 20)'
+                  }
                   className="px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-white text-sm"
                 />
 
