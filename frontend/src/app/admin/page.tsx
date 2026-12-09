@@ -96,7 +96,7 @@ export default function AdminConsolePage() {
   const [mvCandidateId, setMvCandidateId] = useState('');
   const [mvBatchRef, setMvBatchRef] = useState('');
   const [mvType, setMvType] = useState<'BATCH' | 'CORRECTION'>('BATCH');
-  const [mvDelta, setMvDelta] = useState<number>(1);
+  const [mvDelta, setMvDelta] = useState<string>('1');
   const [mvReason, setMvReason] = useState('');
   const [mvCorrects, setMvCorrects] = useState('');
 
@@ -327,6 +327,10 @@ export default function AdminConsolePage() {
   async function handleRecordManualVote(e: React.FormEvent) {
     e.preventDefault();
     if (!selectedId) return;
+    if (!/^-?\d+$/.test(mvDelta.trim()) || Number(mvDelta) === 0) {
+      setBanner({ type: 'err', msg: 'Enter a whole number that is not zero (for a correction, a minus sign removes votes).' });
+      return;
+    }
     setBanner(null);
     const res = await fetch(`/api/v1/admin/elections/${selectedId}/manual-votes`, {
       method: 'POST',
@@ -348,7 +352,8 @@ export default function AdminConsolePage() {
     setMvBatchRef('');
     setMvReason('');
     setMvCorrects('');
-    setBanner({ type: 'ok', msg: `Recorded ${mvType} (${mvDelta > 0 ? `+${mvDelta}` : mvDelta} votes).` });
+    const shown = Number(mvDelta);
+    setBanner({ type: 'ok', msg: `Recorded ${mvType} (${shown > 0 ? `+${shown}` : shown} votes).` });
     await loadDetail(selectedId);
   }
 
@@ -796,7 +801,7 @@ export default function AdminConsolePage() {
                   type="number"
                   required
                   value={mvDelta}
-                  onChange={(e) => setMvDelta(Number(e.target.value))}
+                  onChange={(e) => setMvDelta(e.target.value)}
                   placeholder={
                     mvType === 'CORRECTION'
                       ? 'CHANGE in votes (-2 removes 2, 3 adds 3)'
