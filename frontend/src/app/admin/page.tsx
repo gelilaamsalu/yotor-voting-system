@@ -96,7 +96,7 @@ export default function AdminConsolePage() {
   const [mvCandidateId, setMvCandidateId] = useState('');
   const [mvBatchRef, setMvBatchRef] = useState('');
   const [mvType, setMvType] = useState<'BATCH' | 'CORRECTION'>('BATCH');
-  const [mvDelta, setMvDelta] = useState<number>(1);
+  const [mvDelta, setMvDelta] = useState<string>('1');
   const [mvReason, setMvReason] = useState('');
   const [mvCorrects, setMvCorrects] = useState('');
 
@@ -327,6 +327,10 @@ export default function AdminConsolePage() {
   async function handleRecordManualVote(e: React.FormEvent) {
     e.preventDefault();
     if (!selectedId) return;
+    if (!/^-?\d+$/.test(mvDelta.trim()) || Number(mvDelta) === 0) {
+      setBanner({ type: 'err', msg: 'Enter a whole number that is not zero (for a correction, a minus sign removes votes).' });
+      return;
+    }
     setBanner(null);
     const res = await fetch(`/api/v1/admin/elections/${selectedId}/manual-votes`, {
       method: 'POST',
@@ -348,7 +352,8 @@ export default function AdminConsolePage() {
     setMvBatchRef('');
     setMvReason('');
     setMvCorrects('');
-    setBanner({ type: 'ok', msg: `Recorded ${mvType} (${mvDelta > 0 ? `+${mvDelta}` : mvDelta} votes).` });
+    const shown = Number(mvDelta);
+    setBanner({ type: 'ok', msg: `Recorded ${mvType} (${shown > 0 ? `+${shown}` : shown} votes).` });
     await loadDetail(selectedId);
   }
 
@@ -746,7 +751,11 @@ export default function AdminConsolePage() {
                   required
                   value={mvBatchRef}
                   onChange={(e) => setMvBatchRef(e.target.value)}
-                  placeholder="Batch Ref (e.g. BOX-A-01)"
+                  placeholder={
+                    mvType === 'CORRECTION'
+                      ? 'NEW unique ref for this correction (e.g. CORR-BOX-A-01-1)'
+                      : 'Batch Ref (e.g. BOX-A-01)'
+                  }
                   className="px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-white text-sm"
                 />
 
@@ -781,12 +790,23 @@ export default function AdminConsolePage() {
                   </select>
                 )}
 
+                {mvType === 'CORRECTION' && (
+                  <p className="md:col-span-3 text-xs text-amber-300">
+                    Enter the CHANGE, not the new total: to go from 20 to 18 type -2. Every correction needs its own new
+                    Batch Ref, and entries are never deleted, only offset by another correction.
+                  </p>
+                )}
+
                 <input
                   type="number"
                   required
                   value={mvDelta}
-                  onChange={(e) => setMvDelta(Number(e.target.value))}
-                  placeholder="Vote delta"
+                  onChange={(e) => setMvDelta(e.target.value)}
+                  placeholder={
+                    mvType === 'CORRECTION'
+                      ? 'CHANGE in votes (-2 removes 2, 3 adds 3)'
+                      : 'Votes counted in this batch (e.g. 20)'
+                  }
                   className="px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-white text-sm"
                 />
 
